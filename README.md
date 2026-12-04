@@ -28,7 +28,7 @@ Ask your AI assistant things like:
 ### Workouts
 | Tool | Description |
 |------|-------------|
-| `tp_get_workouts` | List workouts in a date range (max 90 days) |
+| `tp_get_workouts` | List workouts in a date range (max 90 days); `compact: true` returns one small row per workout without description text |
 | `tp_get_workout` | Get full details for a single workout (file `uploaded_at` is TrainingPeaks server time, America/Denver; optional `timezone` adds `uploaded_at_local` converted from that) |
 | `tp_create_workout` | Create a workout with optional interval structure, auto-computed IF/TSS, and optional planned start time |
 | `tp_update_workout` | Update any field of an existing workout, including structured intervals and planned start time; `description_mode: "append"` adds to the description instead of replacing it |
@@ -91,7 +91,7 @@ honoured exactly. They update a **threshold** (FTP / LTHR / threshold pace).
 | Tool | Description |
 |------|-------------|
 | `tp_log_metrics` | Log weight, HRV, sleep, steps, SpO2, pulse, RMR, injury |
-| `tp_get_metrics` | Get health metrics for a date range |
+| `tp_get_metrics` | Get health metrics for a date range; `compact: true` returns one flat row per day keyed by metric label (hrv, pulse, sleep_hours, weight, ...) |
 | `tp_get_nutrition` | Get nutrition data for a date range |
 
 ### Equipment
@@ -249,6 +249,8 @@ tp-mcp serve
 ```
 
 Or in your MCP client config, add it under the server's `env` block. This is a **supported, first-class auth method**, not a testing-only override - it is the recommended path wherever the keyring and encrypted-file backends don't work: headless Linux boxes without Secret Service, containers that are rebuilt (the encrypted file's key is derived from a machine-specific salt, so it doesn't survive a rebuild), and CI.
+
+**Hosted / container deployments:** set `TP_MCP_NO_ANALYSIS_FILE=1` so `tp_analyze_workout` does not write its time-series JSON to `$TMPDIR/tp-mcp/analysis` (the inline result is unchanged; `data_file` is then `null`). Those files are never cleaned up (#205).
 
 Precedence: `TP_AUTH_COOKIE` is always checked **first**, before the system keyring, then the encrypted file, so setting it overrides any stored credential.
 

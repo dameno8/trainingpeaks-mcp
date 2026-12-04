@@ -167,6 +167,15 @@ class TestListTools:
         assert "America/Denver" in get_workout.description  # uploaded_at source zone
         analyze = next(t for t in tools if t.name == "tp_analyze_workout")
         assert "UTC" in analyze.description  # startTimestamp/stopTimestamp source zone
+    async def test_compact_flag_is_advertised_and_optional(self):
+        tools = await list_tools()
+        for name in ("tp_get_workouts", "tp_get_metrics"):
+            t = next(t for t in tools if t.name == name)
+            props = t.input_schema["properties"]
+            assert props["compact"]["type"] == "boolean", name
+            assert props["compact"]["default"] is False, name
+            assert "compact" not in t.input_schema["required"], name
+            assert "compact" in t.description, name
 
     @pytest.mark.asyncio
     async def test_update_workout_schema_includes_structured_workout(self):
@@ -261,6 +270,28 @@ class TestGetWorkoutsDispatch:
 
         assert result["count"] == 2
         assert len(result["workouts"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_compact_flag_reaches_the_tool(self, mock_api_responses):
+        workouts_response = APIResponse(success=True, data=mock_api_responses["workouts"])
+
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_instance = AsyncMock()
+            mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+            mock_instance.get = AsyncMock(return_value=workouts_response)
+            mock_client.return_value.__aenter__.return_value = mock_instance
+
+            result = _parse_result(
+                await call_tool(
+                    "tp_get_workouts",
+                    {"start_date": "2025-01-08", "end_date": "2025-01-09", "compact": True},
+                )
+            )
+
+        assert result["compact"] is True
+        assert all("description" not in w for w in result["workouts"])
+        assert all("has_structure" in w for w in result["workouts"])
+
 
 
 # ---------------------------------------------------------------------------
@@ -694,3 +725,42 @@ class TestStrengthStartTimeAndDuration:
             )
         assert fake.call_args.kwargs["start_time"] == ""
         assert fake.call_args.kwargs["duration_minutes"] == 105
+# tp_get_peaks: advertised pr_type values must match what validation accepts
+# ---------------------------------------------------------------------------
+
+
+class TestGetPeaksSchema:
+    def _peaks_tool(self):
+        from tp_mcp.server import TOOLS
+
+        return next(t for t in TOOLS if t.name == "tp_get_peaks")
+
+    def test_pr_type_description_lists_every_valid_value(self):
+        from tp_mcp.tools.peaks import BIKE_PR_TYPES, RUN_PR_TYPES
+
+        desc = self._peaks_tool().input_schema["properties"]["pr_type"]["description"]
+        for value in BIKE_PR_TYPES + RUN_PR_TYPES:
+            assert value in desc, f"{value} missing from pr_type description"
+
+    def test_description_states_real_default_days(self):
+        tool = self._peaks_tool()
+        assert tool.input_schema["properties"]["days"]["default"] == 3650
+        assert "default 3650" in tool.description
+        assert "default 90" not in tool.description
+
+    @pytest.mark.asyncio
+    async def test_run_half_marathon_accepted(self):
+        peaks_response = APIResponse(success=True, data=[])
+
+        with patch("tp_mcp.tools.peaks.TPClient") as mock_client:
+            mock_instance = AsyncMock()
+            mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+            mock_instance.get = AsyncMock(return_value=peaks_response)
+            mock_client.return_value.__aenter__.return_value = mock_instance
+
+            result = _parse_result(
+                await call_tool("tp_get_peaks", {"sport": "Run", "pr_type": "speedHalfMarathon"})
+            )
+
+        assert result["records"] == []
+        assert result["sport"] == "Run"
