@@ -10,8 +10,8 @@ from zoneinfo import ZoneInfo
 from pydantic import ValidationError
 
 from tp_mcp.client import ErrorCode, TPClient, parse_workout_detail, parse_workout_list
-from tp_mcp.tools._time import resolve_timezone, server_time_to_local
 from tp_mcp.client.http import APIResponse
+from tp_mcp.tools._time import resolve_timezone, server_time_to_local
 from tp_mcp.tools._validation import (
     CreateWorkoutInput,
     DateRangeInput,
