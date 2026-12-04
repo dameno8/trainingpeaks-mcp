@@ -224,6 +224,8 @@ class TestTpGetWorkout:
             "feeling": 3,
             "newComment": "Felt controlled.",
             "hasPrivateWorkoutNoteForCaller": True,
+            "coachComments": "Just roll through everything here.",
+            "athleteComments": "Legs felt heavy.",
         })
         workout_response = APIResponse(success=True, data=workout_data)
         details_response = APIResponse(success=True, data={})
@@ -240,6 +242,35 @@ class TestTpGetWorkout:
         assert result["feeling"] == 3
         assert result["new_comment"] == "Felt controlled."
         assert result["has_private_workout_note"] is True
+        assert result["coach_comment"] == "Just roll through everything here."
+        assert result["athlete_comment"] == "Legs felt heavy."
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("comment_fields, expected", [
+        ({}, None),
+        ({"coachComments": None, "athleteComments": None}, None),
+        ({"coachComments": "", "athleteComments": ""}, ""),
+    ])
+    async def test_get_workout_preserves_empty_activity_comments(
+        self, mock_api_responses, comment_fields, expected,
+    ):
+        """Activity-comment keys remain present even when no comment was entered."""
+        workout_data = dict(mock_api_responses["workout_detail"])
+        workout_data.update(comment_fields)
+        workout_response = APIResponse(success=True, data=workout_data)
+        details_response = APIResponse(success=True, data={})
+
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_instance = AsyncMock()
+            mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+            mock_instance.get = AsyncMock(side_effect=[workout_response, details_response])
+            mock_client.return_value.__aenter__.return_value = mock_instance
+
+            result = await tp_get_workout("1001")
+
+        assert result["coach_comment"] == expected
+        assert result["athlete_comment"] == expected
+        assert result["workout_comments"] == []
 
     @pytest.mark.asyncio
     async def test_get_workout_not_found(self):
@@ -685,10 +716,13 @@ class TestTpPairWorkout:
             },
         )
 
+        gone = APIResponse(success=False, error_code=ErrorCode.NOT_FOUND, message="Resource not found.")
+
         with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
             mock_instance = AsyncMock()
             mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
             mock_instance.post = AsyncMock(return_value=combine_response)
+            mock_instance.get = AsyncMock(return_value=gone)
             mock_client.return_value.__aenter__.return_value = mock_instance
 
             result = await tp_pair_workout(
@@ -698,7 +732,13 @@ class TestTpPairWorkout:
         assert result["success"] is True
         assert result["workout_id"] == 111
         assert result["title"] == "EASY run"
+        assert result["surviving_workout_id"] == "111"
+        assert result["removed_workout_id"] == "222"
+        assert result["merged"] is True
+        assert result["removal_check"] == "confirmed"
         mock_instance.post.assert_called_once()
+        mock_instance.get.assert_called_once()
+        assert mock_instance.get.call_args[0][0] == "/fitness/v6/athletes/123/workouts/222"
         call_args = mock_instance.post.call_args
         assert "/commands/workouts/combine" in call_args[0][0]
         payload = call_args[1]["json"]
@@ -781,3 +821,219 @@ class TestTpPairWorkout:
 
         assert result["isError"] is True
         assert result["error_code"] == "API_ERROR"
+
+
+class TestPairingIdNamespaceHint:
+    """403/404 from the pair/unpair commands carry a hint about strength-namespace ids."""
+
+    @staticmethod
+    def _client(response):
+        mock_instance = AsyncMock()
+        mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+        mock_instance.post = AsyncMock(return_value=response)
+        return mock_instance
+
+    @pytest.mark.asyncio
+    async def test_unpair_403_keeps_code_and_adds_hint(self):
+        denied = APIResponse(
+            success=False, error_code=ErrorCode.AUTH_INVALID,
+            message="Access denied. Check your permissions or re-authenticate.",
+        )
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_client.return_value.__aenter__.return_value = self._client(denied)
+            result = await tp_unpair_workout(workout_id="35884113")
+
+        assert result["isError"] is True
+        assert result["error_code"] == "AUTH_INVALID"  # unchanged: we cannot prove the id's kind
+        assert result["message"].startswith("Access denied.")
+        assert "35884113" in result["message"]
+        assert "tp_get_strength_workouts" in result["message"]
+        assert "tp_get_strength_workouts" in result["hint"]
+
+    @pytest.mark.asyncio
+    async def test_unpair_404_adds_hint(self):
+        missing = APIResponse(success=False, error_code=ErrorCode.NOT_FOUND, message="Resource not found.")
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_client.return_value.__aenter__.return_value = self._client(missing)
+            result = await tp_unpair_workout(workout_id="35884113")
+
+        assert result["error_code"] == "NOT_FOUND"
+        assert "separate API" in result["hint"]
+
+    @pytest.mark.asyncio
+    async def test_unpair_other_errors_are_untouched(self):
+        boom = APIResponse(success=False, error_code=ErrorCode.API_ERROR, message="API error: 500")
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_client.return_value.__aenter__.return_value = self._client(boom)
+            result = await tp_unpair_workout(workout_id="111")
+
+        assert result == {"isError": True, "error_code": "API_ERROR", "message": "API error: 500"}
+
+    @pytest.mark.asyncio
+    async def test_pair_403_names_both_ids_and_adds_hint(self):
+        denied = APIResponse(success=False, error_code=ErrorCode.AUTH_INVALID, message="Access denied.")
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_client.return_value.__aenter__.return_value = self._client(denied)
+            result = await tp_pair_workout(completed_workout_id="4018553158", planned_workout_id="35884113")
+
+        assert result["error_code"] == "AUTH_INVALID"
+        assert "4018553158 / 35884113" in result["message"]
+        assert "cannot be paired or unpaired here" in result["hint"]
+
+    @pytest.mark.asyncio
+    async def test_pair_other_errors_are_untouched(self):
+        boom = APIResponse(success=False, error_code=ErrorCode.RATE_LIMITED, message="Rate limited.")
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_client.return_value.__aenter__.return_value = self._client(boom)
+            result = await tp_pair_workout(completed_workout_id="111", planned_workout_id="222")
+
+        assert result == {"isError": True, "error_code": "RATE_LIMITED", "message": "Rate limited."}
+
+
+class TestTpPairWorkoutOutcome:
+    """The pair result must say which id continues to exist and which is gone."""
+
+    GONE = APIResponse(success=False, error_code=ErrorCode.NOT_FOUND, message="Resource not found.")
+
+    async def _pair(self, returned_id, get_response):
+        combine = APIResponse(success=True, data={"workoutId": returned_id, "title": "EASY run"})
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_instance = AsyncMock()
+            mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+            mock_instance.post = AsyncMock(return_value=combine)
+            mock_instance.get = AsyncMock(return_value=get_response)
+            mock_client.return_value.__aenter__.return_value = mock_instance
+            result = await tp_pair_workout(completed_workout_id="111", planned_workout_id="222")
+        return result, mock_instance
+
+    @pytest.mark.asyncio
+    async def test_completed_id_survives(self):
+        result, inst = await self._pair(111, self.GONE)
+        assert result["surviving_workout_id"] == "111"
+        assert result["removed_workout_id"] == "222"
+        assert result["merged"] is True
+        assert result["removal_check"] == "confirmed"
+        assert result["input_ids"] == {"completed": "111", "planned": "222"}
+        assert "222 no longer exists" in result["message"]
+        assert inst.get.call_args[0][0].endswith("/workouts/222")
+
+    @pytest.mark.asyncio
+    async def test_planned_id_survives(self):
+        result, inst = await self._pair(222, self.GONE)
+        assert result["surviving_workout_id"] == "222"
+        assert result["removed_workout_id"] == "111"
+        assert result["merged"] is True
+        assert result["removal_check"] == "confirmed"
+        assert inst.get.call_args[0][0].endswith("/workouts/111")
+
+    @pytest.mark.asyncio
+    async def test_returned_id_matches_neither_input(self):
+        result, inst = await self._pair(333, self.GONE)
+        assert result["surviving_workout_id"] == "333"
+        assert result["removed_workout_id"] is None
+        assert result["merged"] is False
+        assert result["removal_check"] == "not_applicable"
+        assert "matches neither input" in result["message"]
+        assert "tp_get_workouts" in result["message"]
+        inst.get.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_other_id_still_exists_is_reported_not_guessed(self):
+        still_there = APIResponse(success=True, data={"workoutId": 222, "title": "EASY run"})
+        result, _ = await self._pair(111, still_there)
+        assert result["surviving_workout_id"] == "111"
+        assert result["removed_workout_id"] is None
+        assert result["merged"] is True
+        assert result["removal_check"] == "still_exists"
+        assert "still resolves" in result["message"]
+
+    @pytest.mark.asyncio
+    async def test_verification_failure_is_flagged_unverified(self):
+        flaky = APIResponse(success=False, error_code=ErrorCode.NETWORK_ERROR, message="timeout")
+        result, _ = await self._pair(111, flaky)
+        assert result["surviving_workout_id"] == "111"
+        assert result["removed_workout_id"] == "222"
+        assert result["removal_check"] == "unverified"
+        assert "NETWORK_ERROR" in result["message"]
+
+    @pytest.mark.asyncio
+    async def test_missing_workout_id_in_response(self):
+        combine = APIResponse(success=True, data={"title": "EASY run"})
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_instance = AsyncMock()
+            mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+            mock_instance.post = AsyncMock(return_value=combine)
+            mock_client.return_value.__aenter__.return_value = mock_instance
+            result = await tp_pair_workout(completed_workout_id="111", planned_workout_id="222")
+        assert result["success"] is True
+        assert result["surviving_workout_id"] is None
+        assert result["merged"] is False
+        mock_instance.get.assert_not_called()
+
+
+class TestTpGetWorkoutTimezone:
+    """timezone adds uploaded_at_local next to the raw uploaded_at; default is unchanged.
+
+    dateUploaded is TrainingPeaks server time (America/Denver), NOT UTC. Live
+    example 2026-10-27: file ``...2026-10-27-10-57-53-135Z...`` (10:57:53 UTC)
+    carried dateUploaded 04:57:53 (MDT, UTC-6); in Europe/Madrid that is
+    11:57:53+01:00.
+    """
+
+    def _details(self):
+        return {
+            "workoutDeviceFileInfos": [
+                {
+                    "fileId": 77, "fileSystemId": "fs-1",
+                    "fileName": "2026-10-27-10-57-53-135Z-run.fit", "dateUploaded": "2026-10-27T04:57:53",
+                },
+            ],
+            "attachmentFileInfos": [
+                {"fileId": 78, "fileName": "notes.pdf", "dateUploaded": "2026-01-15T04:57:53"},
+            ],
+        }
+
+    async def _call(self, mock_api_responses, **kwargs):
+        workout_response = APIResponse(success=True, data=mock_api_responses["workout_detail"])
+        details_response = APIResponse(success=True, data=self._details())
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_instance = AsyncMock()
+            mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+            mock_instance.get = AsyncMock(side_effect=[workout_response, details_response])
+            mock_client.return_value.__aenter__.return_value = mock_instance
+            return await tp_get_workout("1001", **kwargs)
+
+    @pytest.mark.asyncio
+    async def test_local_sibling_converts_from_denver_server_time(self, mock_api_responses):
+        result = await self._call(mock_api_responses, timezone="Europe/Madrid")
+        assert result["timezone"] == "Europe/Madrid"
+        device = result["device_files"][0]
+        assert device["uploaded_at"] == "2026-10-27T04:57:53"  # raw server time untouched
+        assert device["uploaded_at_local"] == "2026-10-27T11:57:53+01:00"  # MDT (-6) -> CET (+1)
+        attachment = result["attachment_files"][0]
+        assert attachment["uploaded_at"] == "2026-01-15T04:57:53"
+        assert attachment["uploaded_at_local"] == "2026-01-15T12:57:53+01:00"  # MST (-7) -> CET (+1)
+
+    @pytest.mark.asyncio
+    async def test_local_sibling_in_utc_matches_the_upload_file_name(self, mock_api_responses):
+        result = await self._call(mock_api_responses, timezone="UTC")
+        device = result["device_files"][0]
+        assert device["uploaded_at_local"] == "2026-10-27T10:57:53+00:00"
+        assert "2026-10-27-10-57-53" in device["file_name"]
+
+    @pytest.mark.asyncio
+    async def test_default_output_has_no_local_fields(self, mock_api_responses):
+        result = await self._call(mock_api_responses)
+        assert "timezone" not in result
+        assert "uploaded_at_local" not in result["device_files"][0]
+        assert "uploaded_at_local" not in result["attachment_files"][0]
+        assert result["device_files"][0]["uploaded_at"] == "2026-10-27T04:57:53"
+
+    @pytest.mark.asyncio
+    async def test_unknown_timezone_is_rejected_before_any_api_call(self):
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            result = await tp_get_workout("1001", timezone="Mars/Olympus_Mons")
+        assert result["isError"] is True
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert "Mars/Olympus_Mons" in result["message"]
+        mock_client.assert_not_called()

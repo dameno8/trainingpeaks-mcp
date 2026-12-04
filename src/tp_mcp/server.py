@@ -75,6 +75,7 @@ from tp_mcp.tools import (
     tp_get_profile,
     tp_get_strength_summary,
     tp_get_strength_workout,
+    tp_get_strength_workout_comments,
     tp_get_strength_workouts,
     tp_get_training_plan,
     tp_get_training_plan_workouts,
@@ -114,6 +115,7 @@ from tp_mcp.tools import (
     tp_upload_workout_file,
     tp_validate_structure,
 )
+from tp_mcp.tools._time import TIMEZONE_PARAM_DESCRIPTION
 from tp_mcp.tools.events import EVENT_TYPES
 from tp_mcp.tools.workouts import SPORT_TYPE_MAP
 
@@ -154,6 +156,8 @@ STRUCTURE_DESCRIPTION = (
     " rest (all recovery), coolDown, other."
     " Intensity values are % of threshold (FTP/HR/pace)."
     " Optional per-step: cadence_min, cadence_max (rpm)."
+    " NOT the native wire format (blocks with begin/end/length/targets, as"
+    " returned by tp_get_workout) - pass that as structured_workout instead."
 )
 RAW_STRUCTURE_DESCRIPTION = (
     "Native TrainingPeaks structured workout payload in builder format. "
@@ -221,11 +225,17 @@ TOOLS = [
     ),
     Tool(
         name="tp_get_workout",
-        description="Get workout details by ID. Use after tp_get_workouts.",
+        description=(
+            "Get workout details by ID. Use after tp_get_workouts. "
+            "device_files/attachment_files uploaded_at is TrainingPeaks server time "
+            "(America/Denver, no offset, NOT UTC); pass timezone to get "
+            "uploaded_at_local alongside it, converted from that zone."
+        ),
         input_schema={
             "type": "object",
             "properties": {
                 "workout_id": {"type": "string", "description": "Workout ID"},
+                "timezone": {"type": "string", "description": TIMEZONE_PARAM_DESCRIPTION},
             },
             "required": ["workout_id"],
         },
@@ -279,7 +289,9 @@ TOOLS = [
         description=(
             "Update fields of an existing workout. Supports the same simplified "
             "interval structure format as tp_create_workout plus an optional native "
-            "structured_workout payload, then fetches existing, merges, and saves."
+            "structured_workout payload, then fetches existing, merges, and saves. "
+            "description replaces the existing text by default; set "
+            "description_mode='append' to add to it instead."
         ),
         input_schema={
             "type": "object",
@@ -289,6 +301,15 @@ TOOLS = [
                 "subtype_id": {"type": "integer"},
                 "title": {"type": "string"},
                 "description": {"type": "string"},
+                "description_mode": {
+                    "type": "string",
+                    "enum": ["replace", "append"],
+                    "description": (
+                        "How to apply description: 'replace' (default) overwrites; "
+                        "'append' adds it after the existing text, separated by a blank line."
+                    ),
+                    "default": "replace",
+                },
                 "date": {"type": "string", "description": "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS"},
                 "duration_minutes": {"type": "number"},
                 "distance_km": {"type": "number"},
@@ -361,7 +382,9 @@ TOOLS = [
         name="tp_unpair_workout",
         description=(
             "Unpair a workout. Detaches the completed workout file from the "
-            "planned workout, creating two separate workouts. No data is lost."
+            "planned workout, creating two separate workouts. No data is lost. "
+            "Endurance workouts only (ids from tp_get_workouts): structured "
+            "strength workouts live on a separate API and cannot be unpaired here."
         ),
         input_schema={
             "type": "object",
@@ -378,7 +401,13 @@ TOOLS = [
         name="tp_pair_workout",
         description=(
             "Pair a completed workout with a planned workout. Attaches the "
-            "completed data to the planned workout, merging them into one."
+            "completed data to the planned workout, merging them into one. "
+            "Endurance workouts only (ids from tp_get_workouts): structured "
+            "strength workouts live on a separate API and cannot be paired here. "
+            "The result states surviving_workout_id (the id that continues to "
+            "exist, verified with a follow-up GET), removed_workout_id, merged "
+            "and removal_check ('confirmed' | 'still_exists' | 'unverified'); "
+            "use surviving_workout_id for any further calls."
         ),
         input_schema={
             "type": "object",
@@ -541,10 +570,17 @@ TOOLS = [
     ),
     Tool(
         name="tp_analyze_workout",
-        description="Get workout analysis: metrics, zones, laps. Saves full time-series to JSON file.",
+        description=(
+            "Get workout analysis: metrics, zones, laps. Saves full time-series to JSON file. "
+            "startTimestamp/stopTimestamp are UTC (no offset); pass timezone to get "
+            "startTimestamp_local/stopTimestamp_local alongside them."
+        ),
         input_schema={
             "type": "object",
-            "properties": {"workout_id": {"type": "string"}},
+            "properties": {
+                "workout_id": {"type": "string"},
+                "timezone": {"type": "string", "description": TIMEZONE_PARAM_DESCRIPTION},
+            },
             "required": ["workout_id"],
         },
     ),
@@ -667,17 +703,26 @@ TOOLS = [
     ),
     Tool(
         name="tp_update_hr_zones",
-        description="Update heart rate zones.",
+        description="Update the heart-rate zone set of ONE sport (threshold/LTHR, max, resting), "
+                    "preserving its calculation method. TrainingPeaks keeps separate HR zone sets "
+                    "per sport (general=0, swim=1, bike=2, run=3); workouts use their sport's own "
+                    "set when it exists, so pick the sport whose zones should change - updating "
+                    "'general' does not affect a sport that has its own set. Returns ZONES_MISSING "
+                    "(nothing written) if the athlete has no set for that sport; create one with "
+                    "tp_create_zones.",
         input_schema={
             "type": "object",
             "properties": {
-                "threshold_hr": {"type": "integer"},
-                "max_hr": {"type": "integer"},
-                "resting_hr": {"type": "integer"},
+                "threshold_hr": {"type": "integer",
+                                 "description": "Threshold HR (LTHR) in bpm; bands are recomputed from it."},
+                "max_hr": {"type": "integer", "description": "Maximum HR in bpm (anchor)."},
+                "resting_hr": {"type": "integer", "description": "Resting HR in bpm (anchor)."},
                 "workout_type": {
                     "type": "string",
                     "enum": ["general", "bike", "run", "swim", "xcski", "mtnbike", "rowing"],
-                    "default": "general"},
+                    "default": "general",
+                    "description": "Which sport's HR zone set to update (general -> workoutTypeId 0, "
+                                   "swim -> 1, bike -> 2, run -> 3). Must already exist."},
             },
             "required": [],
         },
@@ -1265,6 +1310,17 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "date": {"type": "string", "description": "Planned date YYYY-MM-DD."},
+                "start_time": {
+                    "type": "string",
+                    "description": (
+                        "Optional planned time of day, HH:MM or HH:MM:SS (24-hour). "
+                        "Separate from date, as in TrainingPeaks' strength API."
+                    ),
+                },
+                "duration_minutes": {
+                    "type": "integer",
+                    "description": "Optional planned duration in minutes (1-1440).",
+                },
                 "title": {"type": "string", "description": "Workout title, e.g. 'Upper Body'."},
                 "instructions": {"type": "string", "description": "Optional session instructions."},
                 "blocks": {
@@ -1326,10 +1382,26 @@ TOOLS = [
         },
     ),
     Tool(
+        name="tp_get_strength_workout_comments",
+        description=(
+            "Get the comments on a strength/gym workout - where the athlete logs "
+            "loads, reps and RPE as free text. Strength workouts live on a separate "
+            "API, so tp_get_workout_comments / tp_get_workout_note return 403 for "
+            "their IDs; use this instead. Returns the comment list (text, date, "
+            "commenter name), total count and whether a private note exists. "
+            "Get IDs from tp_get_strength_workouts."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {"workout_id": {"type": "string", "description": "Strength workout ID."}},
+            "required": ["workout_id"],
+        },
+    ),
+    Tool(
         name="tp_update_strength_workout",
         description=(
             "Update an existing strength workout in place: replace or append blocks, "
-            "retitle, or mark it complete. Preserves everything else, including "
+            "retitle, set the start time or duration, or mark it complete. Preserves everything else, including "
             "Garmin-derived TSS and the attached FIT file — so this is the correct "
             "way to fill in a device-synced workout that arrived with no structure. "
             "Never delete-and-recreate for that: exercise detail is rebuildable, "
@@ -1349,6 +1421,17 @@ TOOLS = [
                 },
                 "title": {"type": "string", "description": "Optional new title."},
                 "instructions": {"type": "string", "description": "Optional new instructions."},
+                "start_time": {
+                    "type": "string",
+                    "description": (
+                        "Optional planned time of day, HH:MM or HH:MM:SS (24-hour). "
+                        "Empty string clears it; omit to leave it unchanged."
+                    ),
+                },
+                "duration_minutes": {
+                    "type": "number",
+                    "description": "Optional planned duration in minutes (0-1440); omit to leave it unchanged.",
+                },
                 "mode": {
                     "type": "string",
                     "enum": ["replace", "append"],
@@ -1644,7 +1727,8 @@ async def _h_get_workouts(args):
     )
 
 @_handler("tp_get_workout")
-async def _h_get_workout(args): return await tp_get_workout(workout_id=args["workout_id"])
+async def _h_get_workout(args):
+    return await tp_get_workout(workout_id=args["workout_id"], timezone=args.get("timezone"))
 
 @_handler("tp_create_workout")
 async def _h_create_workout(args):
@@ -1672,6 +1756,7 @@ async def _h_update_workout(args):
         rpe=args.get("rpe"), structure=args.get("structure"),
         structured_workout=args.get("structured_workout"),
         is_hidden=args.get("is_hidden"),
+        description_mode=args.get("description_mode", "replace"),
     )
 
 @_handler("tp_delete_workout")
@@ -1748,7 +1833,8 @@ async def _h_get_peaks(args):
     return await tp_get_peaks(sport=args["sport"], pr_type=args["pr_type"], days=args.get("days", 3650))
 
 @_handler("tp_analyze_workout")
-async def _h_analyze(args): return await tp_analyze_workout(workout_id=args["workout_id"])
+async def _h_analyze(args):
+    return await tp_analyze_workout(workout_id=args["workout_id"], timezone=args.get("timezone"))
 
 # --- Structured strength / gym ---
 @_handler("tp_search_exercises")
@@ -1761,7 +1847,8 @@ async def _h_search_exercises(args):
 async def _h_create_strength(args):
     return await tp_create_strength_workout(
         date=args["date"], title=args["title"],
-        blocks=args.get("blocks") or [], instructions=args.get("instructions"))
+        blocks=args.get("blocks") or [], instructions=args.get("instructions"),
+        start_time=args.get("start_time"), duration_minutes=args.get("duration_minutes"))
 
 @_handler("tp_get_strength_summary")
 async def _h_get_strength_summary(args):
@@ -1776,11 +1863,16 @@ async def _h_get_strength_workouts(args):
 async def _h_get_strength_workout(args):
     return await tp_get_strength_workout(workout_id=args["workout_id"])
 
+@_handler("tp_get_strength_workout_comments")
+async def _h_get_strength_workout_comments(args):
+    return await tp_get_strength_workout_comments(workout_id=args["workout_id"])
+
 @_handler("tp_update_strength_workout")
 async def _h_update_strength(args):
     return await tp_update_strength_workout(
         workout_id=args["workout_id"], blocks=args.get("blocks"),
         title=args.get("title"), instructions=args.get("instructions"),
+        start_time=args.get("start_time"), duration_minutes=args.get("duration_minutes"),
         mode=args.get("mode", "replace"),
         mark_complete=bool(args.get("mark_complete", False)),
         dry_run=bool(args.get("dry_run", False)))

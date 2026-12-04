@@ -951,6 +951,38 @@ class TestWorkoutComments:
         mock_instance.get.assert_called_once_with("/fitness/v6/athletes/123/workouts/1001")
 
     @pytest.mark.asyncio
+    async def test_get_comments_403_hints_at_strength_tool(self):
+        """Strength-builder IDs get 403 from /fitness/v6 - point at the strength tool, keep the code."""
+        response = APIResponse(success=False, error_code=ErrorCode.AUTH_INVALID, message="Access denied.")
+
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_instance = AsyncMock()
+            mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+            mock_instance.get = AsyncMock(return_value=response)
+            mock_client.return_value.__aenter__.return_value = mock_instance
+
+            result = await tp_get_workout_comments("30029659")
+
+        assert result["error_code"] == "AUTH_INVALID"
+        assert result["message"].startswith("Access denied.")
+        assert "tp_get_strength_workout_comments" in result["message"]
+
+    @pytest.mark.asyncio
+    async def test_get_comments_other_errors_unhinted(self):
+        response = APIResponse(success=False, error_code=ErrorCode.NOT_FOUND, message="Resource not found.")
+
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_instance = AsyncMock()
+            mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+            mock_instance.get = AsyncMock(return_value=response)
+            mock_client.return_value.__aenter__.return_value = mock_instance
+
+            result = await tp_get_workout_comments("1001")
+
+        assert result["error_code"] == "NOT_FOUND"
+        assert result["message"] == "Resource not found."
+
+    @pytest.mark.asyncio
     async def test_get_comments_empty(self):
         response = APIResponse(success=True, data={"workoutId": 1001, "workoutComments": []})
 
@@ -1037,6 +1069,21 @@ class TestWorkoutNote:
         assert result["workout_id"] == "1001"
         assert result["updated_at"] == "2026-03-01T10:00:00Z"
         mock_instance.get.assert_called_once_with("/fitness/v6/workouts/1001/privateWorkoutNote")
+
+    @pytest.mark.asyncio
+    async def test_get_note_403_hints_at_strength_tool(self):
+        response = APIResponse(success=False, error_code=ErrorCode.AUTH_INVALID, message="Access denied.")
+
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_instance = AsyncMock()
+            mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+            mock_instance.get = AsyncMock(return_value=response)
+            mock_client.return_value.__aenter__.return_value = mock_instance
+
+            result = await tp_get_workout_note("30029659")
+
+        assert result["error_code"] == "AUTH_INVALID"
+        assert "tp_get_strength_workout_comments" in result["message"]
 
     @pytest.mark.asyncio
     async def test_get_note_empty(self):
@@ -1155,3 +1202,154 @@ class TestWorkoutNote:
         result = await tp_set_workout_note("abc", "note")
         assert result["isError"] is True
         assert result["error_code"] == "VALIDATION_ERROR"
+
+
+class TestStructureShapeErrorsOnWritePath:
+    """Wire-format / malformed `structure` must fail validation before any API call."""
+
+    WIRE_LIST = [
+        {
+            "type": "step",
+            "length": {"value": 1, "unit": "repetition"},
+            "steps": [
+                {
+                    "name": "Warm up",
+                    "type": "step",
+                    "length": {"value": 600, "unit": "second"},
+                    "targets": [{"minValue": 40, "maxValue": 55}],
+                    "intensityClass": "warmUp",
+                }
+            ],
+            "begin": 0,
+            "end": 600,
+        }
+    ]
+
+    @pytest.mark.asyncio
+    async def test_create_with_wire_list_returns_validation_error(self):
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            result = await tp_create_workout(
+                date_str="2026-03-01",
+                sport="Bike",
+                title="Wire",
+                structure=self.WIRE_LIST,
+            )
+
+        assert result["isError"] is True
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert "wire format" in result["message"]
+        assert "structured_workout" in result["message"]
+        assert "duration_seconds" in result["message"]
+        mock_client.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_create_with_wire_list_as_json_string_returns_validation_error(self):
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            result = await tp_create_workout(
+                date_str="2026-03-01",
+                sport="Bike",
+                title="Wire",
+                structure=json.dumps(self.WIRE_LIST),
+            )
+
+        assert result["isError"] is True
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert "wire format" in result["message"]
+        mock_client.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_create_with_object_missing_steps_returns_validation_error(self):
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            result = await tp_create_workout(
+                date_str="2026-03-01",
+                sport="Bike",
+                title="No steps",
+                structure={"primaryIntensityMetric": "percentOfFtp"},
+            )
+
+        assert result["isError"] is True
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert "'steps'" in result["message"]
+        mock_client.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_update_with_wire_list_returns_validation_error(self):
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            result = await tp_update_workout(workout_id="1001", structure=self.WIRE_LIST)
+
+        assert result["isError"] is True
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert "wire format" in result["message"]
+        assert "structured_workout" in result["message"]
+        mock_client.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_update_with_object_missing_steps_returns_validation_error(self):
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            result = await tp_update_workout(workout_id="1001", structure={"steps_": []})
+
+        assert result["isError"] is True
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert "'steps'" in result["message"]
+        mock_client.assert_not_called()
+
+
+class TestUpdateDescriptionMode:
+    """description_mode='append' adds to the existing description; default replaces."""
+
+    async def _update(self, existing_description, **kwargs):
+        existing = {"workoutId": 1001, "title": "Easy run"}
+        if existing_description is not None:
+            existing["description"] = existing_description
+        get_response = APIResponse(success=True, data=existing)
+        put_response = APIResponse(success=True, data=None)
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_instance = AsyncMock()
+            mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+            mock_instance.get = AsyncMock(return_value=get_response)
+            mock_instance.put = AsyncMock(return_value=put_response)
+            mock_client.return_value.__aenter__.return_value = mock_instance
+            result = await tp_update_workout(workout_id="1001", **kwargs)
+        assert result["success"] is True
+        return mock_instance.put.call_args[1]["json"]
+
+    @pytest.mark.asyncio
+    async def test_default_replaces(self):
+        payload = await self._update("Old text.", description="New text.")
+        assert payload["description"] == "New text."
+
+    @pytest.mark.asyncio
+    async def test_explicit_replace(self):
+        payload = await self._update("Old text.", description="New text.", description_mode="replace")
+        assert payload["description"] == "New text."
+
+    @pytest.mark.asyncio
+    async def test_append_separates_with_blank_line(self):
+        payload = await self._update("Old text.", description="Debrief: felt good.", description_mode="append")
+        assert payload["description"] == "Old text.\n\nDebrief: felt good."
+
+    @pytest.mark.asyncio
+    async def test_append_strips_trailing_whitespace_before_separator(self):
+        payload = await self._update("Old text.\n\n", description="More.", description_mode="append")
+        assert payload["description"] == "Old text.\n\nMore."
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("existing", [None, "", "   \n"])
+    async def test_append_to_empty_is_just_the_new_text(self, existing):
+        payload = await self._update(existing, description="Fresh.", description_mode="append")
+        assert payload["description"] == "Fresh."
+
+    @pytest.mark.asyncio
+    async def test_append_without_description_leaves_it_alone(self):
+        payload = await self._update("Old text.", title="Renamed", description_mode="append")
+        assert payload["description"] == "Old text."
+        assert payload["title"] == "Renamed"
+
+    @pytest.mark.asyncio
+    async def test_invalid_mode_is_rejected_before_any_api_call(self):
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            result = await tp_update_workout(workout_id="1001", description="x", description_mode="prepend")
+        assert result["isError"] is True
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert "description_mode" in result["message"]
+        mock_client.assert_not_called()

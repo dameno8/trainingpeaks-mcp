@@ -117,6 +117,7 @@ class TestListTools:
             "tp_get_strength_summary",
             "tp_get_strength_workouts",
             "tp_get_strength_workout",
+            "tp_get_strength_workout_comments",
             "tp_update_strength_workout",
             "tp_delete_strength_workout",
             "tp_list_training_plans",
@@ -142,6 +143,30 @@ class TestListTools:
         assert "structured_workout" not in cw.input_schema["required"]
         assert "is_hidden" not in cw.input_schema["required"]
         assert props["is_hidden"]["default"] is False
+
+    @pytest.mark.asyncio
+    async def test_update_workout_schema_advertises_description_mode(self):
+        tools = await list_tools()
+        uw = next(t for t in tools if t.name == "tp_update_workout")
+        props = uw.input_schema["properties"]
+        assert props["description_mode"]["enum"] == ["replace", "append"]
+        assert props["description_mode"]["default"] == "replace"
+        assert "description_mode" not in uw.input_schema["required"]
+        assert "append" in uw.description
+
+    @pytest.mark.asyncio
+    async def test_timezone_param_is_advertised_and_optional(self):
+        tools = await list_tools()
+        for name in ("tp_get_workout", "tp_analyze_workout"):
+            t = next(t for t in tools if t.name == name)
+            props = t.input_schema["properties"]
+            assert props["timezone"]["type"] == "string", name
+            assert "IANA" in props["timezone"]["description"], name
+            assert "timezone" not in t.input_schema["required"], name
+        get_workout = next(t for t in tools if t.name == "tp_get_workout")
+        assert "America/Denver" in get_workout.description  # uploaded_at source zone
+        analyze = next(t for t in tools if t.name == "tp_analyze_workout")
+        assert "UTC" in analyze.description  # startTimestamp/stopTimestamp source zone
 
     @pytest.mark.asyncio
     async def test_update_workout_schema_includes_structured_workout(self):
@@ -625,3 +650,47 @@ class TestCatchAllErrorHandler:
         assert "secret" not in result["message"]
         assert "password" not in result["message"]
         assert "internal error" in result["message"].lower()
+
+
+# ---------------------------------------------------------------------------
+# Strength start time / duration
+# ---------------------------------------------------------------------------
+
+
+class TestStrengthStartTimeAndDuration:
+    """start_time and duration_minutes are advertised and reach the tool functions."""
+
+    @pytest.mark.asyncio
+    async def test_strength_schemas_advertise_fields(self):
+        tools = await list_tools()
+        for name in ("tp_create_strength_workout", "tp_update_strength_workout"):
+            tool = next(t for t in tools if t.name == name)
+            props = tool.input_schema["properties"]
+            assert "start_time" in props
+            assert "HH:MM" in props["start_time"]["description"]
+            assert "duration_minutes" in props
+            assert "start_time" not in tool.input_schema.get("required", [])
+            assert "duration_minutes" not in tool.input_schema.get("required", [])
+
+    @pytest.mark.asyncio
+    async def test_create_handler_passes_fields(self):
+        fake = AsyncMock(return_value={"workout_id": "1"})
+        with patch("tp_mcp.server.tp_create_strength_workout", fake):
+            await call_tool(
+                "tp_create_strength_workout",
+                {"date": "2027-01-06", "title": "Day", "blocks": [],
+                 "start_time": "09:30", "duration_minutes": 45},
+            )
+        assert fake.call_args.kwargs["start_time"] == "09:30"
+        assert fake.call_args.kwargs["duration_minutes"] == 45
+
+    @pytest.mark.asyncio
+    async def test_update_handler_passes_fields(self):
+        fake = AsyncMock(return_value={"workout_id": "1"})
+        with patch("tp_mcp.server.tp_update_strength_workout", fake):
+            await call_tool(
+                "tp_update_strength_workout",
+                {"workout_id": "1", "start_time": "", "duration_minutes": 105},
+            )
+        assert fake.call_args.kwargs["start_time"] == ""
+        assert fake.call_args.kwargs["duration_minutes"] == 105

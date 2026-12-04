@@ -23,19 +23,19 @@ Ask your AI assistant things like:
 - "Set my FTP to 310 and update my power zones"
 - "Add a calendar note for next Monday: rest day, travel"
 
-## Tools (84)
+## Tools (86)
 
 ### Workouts
 | Tool | Description |
 |------|-------------|
 | `tp_get_workouts` | List workouts in a date range (max 90 days) |
-| `tp_get_workout` | Get full details for a single workout |
+| `tp_get_workout` | Get full details for a single workout (file `uploaded_at` is TrainingPeaks server time, America/Denver; optional `timezone` adds `uploaded_at_local` converted from that) |
 | `tp_create_workout` | Create a workout with optional interval structure, auto-computed IF/TSS, and optional planned start time |
-| `tp_update_workout` | Update any field of an existing workout, including structured intervals and planned start time |
+| `tp_update_workout` | Update any field of an existing workout, including structured intervals and planned start time; `description_mode: "append"` adds to the description instead of replacing it |
 | `tp_delete_workout` | Delete a workout |
 | `tp_copy_workout` | Copy a workout to a new date (preserves structure and planned fields) |
 | `tp_reorder_workouts` | Reorder workouts on a given day |
-| `tp_pair_workout` | Pair a completed workout with a planned workout (merges into one) |
+| `tp_pair_workout` | Pair a completed workout with a planned workout (merges into one; reports `surviving_workout_id` / `removed_workout_id`) |
 | `tp_unpair_workout` | Unpair a workout (splits into separate completed and planned workouts) |
 | `tp_validate_structure` | Validate interval structure without creating a workout |
 | `tp_get_workout_comments` | Get comments on a workout |
@@ -46,10 +46,15 @@ Ask your AI assistant things like:
 | `tp_download_workout_file` | Download a workout's device file |
 | `tp_delete_workout_file` | Delete an attached file from a workout |
 
+`tp_get_workout` includes `coach_comment` (pre-activity instructions) and
+`athlete_comment` (post-activity feedback), separate from the chat-style
+`workout_comments` list. The field names match `tp_update_workout`; absent or
+null comments are returned as `null`, and empty strings are preserved.
+
 ### Analysis & Performance
 | Tool | Description |
 |------|-------------|
-| `tp_analyze_workout` | Detailed analysis with time-series data, zones, and laps |
+| `tp_analyze_workout` | Detailed analysis with time-series data, zones, and laps (`startTimestamp`/`stopTimestamp` are UTC; optional `timezone` adds `*_local` with offset) |
 | `tp_get_peaks` | Power PRs (5s-90min) and running PRs (400m-marathon) |
 | `tp_get_workout_prs` | PRs set during a specific session |
 | `tp_get_fitness` | CTL, ATL, and TSB trend (fitness, fatigue, form) |
@@ -61,7 +66,7 @@ Ask your AI assistant things like:
 |------|-------------|
 | `tp_get_athlete_settings` | Get FTP, thresholds, zones, profile |
 | `tp_update_ftp` | Update FTP for a sport's power set (bike default; preserves the set's calculation method) |
-| `tp_update_hr_zones` | Update HR threshold/max/resting for a sport (general/bike/run/swim), preserving the method |
+| `tp_update_hr_zones` | Update HR threshold/max/resting for ONE sport's zone set (general/bike/run/swim), preserving the method; returns `ZONES_MISSING` if that sport has no set yet (use `tp_create_zones`) |
 | `tp_update_speed_zones` | Update run/swim threshold pace, preserving the method |
 | `tp_create_zones` | Create a NEW per-sport zone set from scratch (choose the calculation method); errors if one already exists |
 | `tp_get_zone_methods` | List available zone-calculation methods per metric (power/HR/pace) with each method's zone count and labels |
@@ -133,11 +138,12 @@ honoured exactly. They update a **threshold** (FTP / LTHR / threshold pace).
 | Tool | Description |
 |------|-------------|
 | `tp_search_exercises` | Search the built-in strength exercise library by name (offline) |
-| `tp_create_strength_workout` | Create a structured strength/gym workout (blocks of exercises with sets and parameters) |
+| `tp_create_strength_workout` | Create a structured strength/gym workout (blocks of exercises with sets and parameters), with optional planned start time and duration |
 | `tp_get_strength_summary` | Get a strength workout's compliance summary (blocks/prescriptions/sets completed) |
 | `tp_get_strength_workouts` | List strength/gym workouts in a date range (they don't appear in `tp_get_workouts`) |
 | `tp_get_strength_workout` | Get a strength workout's full detail: blocks, exercises, sets, prescribed vs executed weights |
-| `tp_update_strength_workout` | Update a strength workout in place (replace/append blocks, retitle, mark complete) - preserves Garmin TSS and FIT files, so use this rather than delete-and-recreate on device-synced workouts |
+| `tp_get_strength_workout_comments` | Get the comments on a strength workout (where loads/RPE get logged as text) - the fitness-API comment/note tools return 403 for strength IDs |
+| `tp_update_strength_workout` | Update a strength workout in place (replace/append blocks, retitle, set planned start time or duration, mark complete) - preserves Garmin TSS and FIT files, so use this rather than delete-and-recreate on device-synced workouts |
 | `tp_delete_strength_workout` | Delete a strength workout by ID |
 
 ### Athlete Groups (coach accounts)

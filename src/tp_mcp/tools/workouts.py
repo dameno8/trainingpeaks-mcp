@@ -5,10 +5,13 @@ import logging
 from datetime import date as date_type
 from datetime import datetime as datetime_type
 from typing import Any, Literal, NamedTuple
+from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
-from tp_mcp.client import TPClient, parse_workout_detail, parse_workout_list
+from tp_mcp.client import ErrorCode, TPClient, parse_workout_detail, parse_workout_list
+from tp_mcp.client.http import APIResponse
+from tp_mcp.tools._time import resolve_timezone, server_time_to_local
 from tp_mcp.tools._validation import (
     CreateWorkoutInput,
     DateRangeInput,
@@ -33,8 +36,14 @@ class StructurePayload(NamedTuple):
     error: str | None
 
 
-def _extract_file_infos(raw_data: dict, key: str) -> list[dict]:
-    """Normalize TP workout file metadata arrays."""
+def _extract_file_infos(raw_data: dict, key: str, zone: ZoneInfo | None = None) -> list[dict]:
+    """Normalize TP workout file metadata arrays.
+
+    ``uploaded_at`` is TP's ``dateUploaded`` as-is: a naive timestamp in
+    TrainingPeaks **server time (America/Denver)**, not UTC. When ``zone`` is
+    given an ``uploaded_at_local`` sibling with offset is added, converted
+    from Denver time (DST-aware).
+    """
     infos = raw_data.get(key)
     if not isinstance(infos, list):
         return []
@@ -43,12 +52,15 @@ def _extract_file_infos(raw_data: dict, key: str) -> list[dict]:
         if not isinstance(item, dict):
             continue
         file_id = item.get("fileId")
-        normalized.append({
+        entry = {
             "file_id": str(file_id) if file_id is not None else None,
             "file_system_id": item.get("fileSystemId"),
             "file_name": item.get("fileName"),
             "uploaded_at": item.get("dateUploaded"),
-        })
+        }
+        if zone is not None:
+            entry["uploaded_at_local"] = server_time_to_local(item.get("dateUploaded"), zone)
+        normalized.append(entry)
     return normalized
 
 
@@ -264,11 +276,14 @@ async def tp_get_workouts(
             }
 
 
-async def tp_get_workout(workout_id: str) -> dict[str, Any]:
+async def tp_get_workout(workout_id: str, timezone: str | None = None) -> dict[str, Any]:
     """Get full details for a single workout.
 
     Args:
         workout_id: The workout ID.
+        timezone: Optional IANA zone name. When given, each file's
+            ``uploaded_at`` (naive TrainingPeaks server time, America/Denver)
+            gets an ``uploaded_at_local`` sibling with offset.
 
     Returns:
         Dict with full workout details including structure.
@@ -282,6 +297,10 @@ async def tp_get_workout(workout_id: str) -> dict[str, Any]:
             "error_code": "VALIDATION_ERROR",
             "message": msg,
         }
+
+    zone, tz_error = resolve_timezone(timezone)
+    if tz_error is not None:
+        return tz_error
 
     async with TPClient() as client:
         athlete_id = await client.ensure_athlete_id()
@@ -326,7 +345,7 @@ async def tp_get_workout(workout_id: str) -> dict[str, Any]:
             workout = parse_workout_detail(raw_data)
             workout_comments = raw_data.get("workoutComments") or []
 
-            return {
+            result: dict[str, Any] = {
                 "id": str(workout.id),
                 "date": workout.date.isoformat(),
                 "title": workout.title,
@@ -337,6 +356,10 @@ async def tp_get_workout(workout_id: str) -> dict[str, Any]:
                 "rpe": raw_data.get("rpe"),
                 "feeling": raw_data.get("feeling"),
                 "new_comment": raw_data.get("newComment"),
+                # TP UI "Pre-Activity Comments" (coach) / "Post-Activity Comments"
+                # (athlete) — distinct from the chat-style workout_comments.
+                "coach_comment": raw_data.get("coachComments"),
+                "athlete_comment": raw_data.get("athleteComments"),
                 "has_private_workout_note": raw_data.get("hasPrivateWorkoutNoteForCaller"),
                 "metrics": {
                     "duration_planned": workout.duration_planned,
@@ -357,9 +380,12 @@ async def tp_get_workout(workout_id: str) -> dict[str, Any]:
                 "completed": workout.completed,
                 "structured_workout": structured_workout,
                 "workout_comments": workout_comments,
-                "device_files": _extract_file_infos(details_raw, "workoutDeviceFileInfos"),
-                "attachment_files": _extract_file_infos(details_raw, "attachmentFileInfos"),
+                "device_files": _extract_file_infos(details_raw, "workoutDeviceFileInfos", zone),
+                "attachment_files": _extract_file_infos(details_raw, "attachmentFileInfos", zone),
             }
+            if zone is not None:
+                result["timezone"] = zone.key
+            return result
 
         except Exception:
             logger.exception("Failed to parse workout")
@@ -547,6 +573,20 @@ async def tp_create_workout(
         }
 
 
+def _merge_description(current: Any, new: str, mode: str) -> str:
+    """Apply ``new`` to the current description text according to ``mode``.
+
+    ``append`` joins the two with a blank line; if there is no existing text
+    (or it is only whitespace) the result is just ``new``.
+    """
+    if mode != "append":
+        return new
+    base = current.rstrip() if isinstance(current, str) else ""
+    if not base:
+        return new
+    return f"{base}\n\n{new}"
+
+
 async def tp_update_workout(
     workout_id: str,
     sport: str | None = None,
@@ -565,6 +605,7 @@ async def tp_update_workout(
     is_hidden: bool | None = None,
     structure: dict[str, Any] | str | None = None,
     structured_workout: dict[str, Any] | None = None,
+    description_mode: Literal["replace", "append"] = "replace",
 ) -> dict[str, Any]:
     """Update fields of an existing workout.
 
@@ -573,9 +614,21 @@ async def tp_update_workout(
     Supports either simplified ``structure`` input or a native
     ``structured_workout`` payload, but not both in the same call.
 
+    ``description_mode`` controls how ``description`` is applied: ``"replace"``
+    (default) overwrites the existing text; ``"append"`` adds the new text
+    after the existing description, separated by a blank line. It has no
+    effect when ``description`` is not given.
+
     Returns:
         Dict with updated workout details or error.
     """
+    if description_mode not in ("replace", "append"):
+        return {
+            "isError": True,
+            "error_code": "VALIDATION_ERROR",
+            "message": f"description_mode must be 'replace' or 'append', got {description_mode!r}.",
+        }
+
     try:
         params = UpdateWorkoutInput(
             workout_id=workout_id,
@@ -672,7 +725,9 @@ async def tp_update_workout(
         if params.title is not None:
             existing["title"] = params.title
         if params.description is not None:
-            existing["description"] = params.description
+            existing["description"] = _merge_description(
+                existing.get("description"), params.description, description_mode,
+            )
         if params.date is not None:
             existing["workoutDay"] = _format_workout_day(params.date)
             if isinstance(params.date, datetime_type):
@@ -966,6 +1021,24 @@ async def tp_reorder_workouts(workout_ids: list[int]) -> dict[str, Any]:
         }
 
 
+_STRENGTH_HINT = (
+    " If this is a strength-builder (gym) workout its comments live on the "
+    "strength API: use tp_get_strength_workout_comments instead."
+)
+
+
+def _strength_hint(response: APIResponse) -> str:
+    """Append the strength-tool hint to a fitness-API error when it is a 403.
+
+    Strength-builder workouts are not served by /fitness/v6, which answers 403
+    (mapped to AUTH_INVALID) for their IDs - indistinguishable from a real
+    permissions problem without this hint. The error code is left unchanged.
+    """
+    if response.error_code is ErrorCode.AUTH_INVALID:
+        return (response.message or "") + _STRENGTH_HINT
+    return response.message
+
+
 async def tp_get_workout_comments(workout_id: str) -> dict[str, Any]:
     """Get comments on a workout.
 
@@ -1001,7 +1074,7 @@ async def tp_get_workout_comments(workout_id: str) -> dict[str, Any]:
             return {
                 "isError": True,
                 "error_code": response.error_code.value if response.error_code else "API_ERROR",
-                "message": response.message,
+                "message": _strength_hint(response),
             }
 
         raw = response.data if isinstance(response.data, dict) else {}
@@ -1122,7 +1195,7 @@ async def tp_get_workout_note(workout_id: str) -> dict[str, Any]:
             return {
                 "isError": True,
                 "error_code": response.error_code.value if response.error_code else "API_ERROR",
-                "message": response.message,
+                "message": _strength_hint(response),
             }
 
         data = response.data if isinstance(response.data, dict) else {}
@@ -1181,6 +1254,32 @@ async def tp_set_workout_note(workout_id: str, note: str) -> dict[str, Any]:
         }
 
 
+# Pair/unpair go through the fitness v6 *commands* endpoints, which only know
+# endurance workouts. Structured-strength workouts (tp_get_strength_workouts,
+# ids from the Peaksware /rx/activity API) are a separate id space: such an id
+# either does not exist in the fitness namespace (404) or collides with some
+# other athlete's old endurance workout (403 -> AUTH_INVALID). Neither status
+# says "wrong kind of id", so the hint below does.
+_PAIRING_ID_HINT = (
+    "This endpoint only handles endurance workouts from tp_get_workouts. If this id came "
+    "from tp_get_strength_workouts (structured strength workouts live on a separate API) "
+    "it cannot be paired or unpaired here; a strength id can also collide with another "
+    "athlete's endurance workout, which the API reports as 403/AUTH_INVALID. Confirm the "
+    "id with tp_get_workout before retrying."
+)
+
+
+def _pairing_error(response: Any, ids: str) -> dict[str, Any]:
+    """Error envelope for a failed pair/unpair command, with the id-namespace hint on 403/404."""
+    code = response.error_code.value if response.error_code else "API_ERROR"
+    message = response.message
+    result: dict[str, Any] = {"isError": True, "error_code": code, "message": message}
+    if response.error_code in (ErrorCode.AUTH_INVALID, ErrorCode.NOT_FOUND):
+        result["message"] = f"{message} Workout id(s) {ids} could not be resolved for this command. {_PAIRING_ID_HINT}"
+        result["hint"] = _PAIRING_ID_HINT
+    return result
+
+
 async def tp_unpair_workout(workout_id: str) -> dict[str, Any]:
     """Unpair (split) a paired workout into separate completed and planned workouts.
 
@@ -1219,11 +1318,7 @@ async def tp_unpair_workout(workout_id: str) -> dict[str, Any]:
         response = await client.post(endpoint)
 
         if response.is_error:
-            return {
-                "isError": True,
-                "error_code": response.error_code.value if response.error_code else "API_ERROR",
-                "message": response.message,
-            }
+            return _pairing_error(response, str(validated.workout_id))
 
         if not isinstance(response.data, dict):
             return {
@@ -1303,11 +1398,9 @@ async def tp_pair_workout(
         response = await client.post(endpoint, json=payload)
 
         if response.is_error:
-            return {
-                "isError": True,
-                "error_code": response.error_code.value if response.error_code else "API_ERROR",
-                "message": response.message,
-            }
+            return _pairing_error(
+                response, f"{validated_completed.workout_id} / {validated_planned.workout_id}",
+            )
 
         if not isinstance(response.data, dict):
             return {
@@ -1316,13 +1409,92 @@ async def tp_pair_workout(
                 "message": "Unexpected response format from API.",
             }
 
+        outcome = await _pairing_outcome(
+            client, athlete_id, response.data.get("workoutId"),
+            validated_completed.workout_id, validated_planned.workout_id,
+        )
+
         return {
             "success": True,
-            "message": (
-                f"Workout {validated_completed.workout_id} paired with "
-                f"planned workout {validated_planned.workout_id}."
-            ),
+            "message": outcome.pop("note"),
             "workout_id": response.data.get("workoutId"),
+            **outcome,
             "title": response.data.get("title"),
             "workout": response.data,
         }
+
+
+async def _pairing_outcome(
+    client: TPClient,
+    athlete_id: int,
+    returned_id: Any,
+    completed_id: int,
+    planned_id: int,
+) -> dict[str, Any]:
+    """Work out which input id survived a combine and which one is gone.
+
+    The combine command returns the merged workout. Its ``workoutId`` is the
+    surviving id; the other input id should no longer resolve. That is
+    verified with one GET so the caller never has to guess (TP has been seen
+    to re-issue a fresh id for a leftover planned entry, so the day should be
+    re-listed when ``removal_check`` is not ``"confirmed"``).
+    """
+    try:
+        surviving = int(returned_id) if returned_id is not None else None
+    except (TypeError, ValueError):
+        surviving = None
+
+    inputs = {"completed": str(completed_id), "planned": str(planned_id)}
+    if surviving == completed_id:
+        presumed_removed: int | None = planned_id
+    elif surviving == planned_id:
+        presumed_removed = completed_id
+    else:
+        presumed_removed = None
+
+    if presumed_removed is None:
+        return {
+            "merged": False,
+            "surviving_workout_id": str(surviving) if surviving is not None else None,
+            "removed_workout_id": None,
+            "removal_check": "not_applicable",
+            "input_ids": inputs,
+            "note": (
+                f"TrainingPeaks returned workout id {surviving} which matches neither input "
+                f"({completed_id} completed, {planned_id} planned). Re-list the day with "
+                "tp_get_workouts to see which ids now exist."
+            ),
+        }
+
+    check = await client.get(f"/fitness/v6/athletes/{athlete_id}/workouts/{presumed_removed}")
+    if check.is_error and check.error_code == ErrorCode.NOT_FOUND:
+        removal_check = "confirmed"
+        removed: int | None = presumed_removed
+        note = (
+            f"Paired: completed {completed_id} + planned {planned_id} -> workout {surviving} "
+            f"continues to exist; id {presumed_removed} no longer exists."
+        )
+    elif check.success:
+        removal_check = "still_exists"
+        removed = None
+        note = (
+            f"Paired: workout {surviving} carries the merged data, but id {presumed_removed} "
+            "still resolves on the calendar. Re-list the day with tp_get_workouts before "
+            "using either id again."
+        )
+    else:
+        removal_check = "unverified"
+        removed = presumed_removed
+        note = (
+            f"Paired: workout {surviving} continues to exist; id {presumed_removed} is "
+            f"presumed removed but could not be verified ({check.error_code.value if check.error_code else 'error'})."
+        )
+
+    return {
+        "merged": True,
+        "surviving_workout_id": str(surviving),
+        "removed_workout_id": str(removed) if removed is not None else None,
+        "removal_check": removal_check,
+        "input_ids": inputs,
+        "note": note,
+    }
