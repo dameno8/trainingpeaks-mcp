@@ -42,6 +42,7 @@ from pydantic import ValidationError
 from tp_mcp.client import TPClient, parse_workout_analysis
 from tp_mcp.tools._time import resolve_timezone, utc_to_local
 from tp_mcp.tools._validation import WorkoutIdInput, format_validation_error
+from tp_mcp.tools.pedaling import pedaling_summary
 
 logger = logging.getLogger("tp-mcp")
 
@@ -341,4 +342,8 @@ async def tp_analyze_workout(workout_id: str, timezone: str | None = None) -> di
             "data_file": data_file,
         }
     )
+    # Pedaling metrics from the time series (dual-sided power meters only)
+    pedaling = pedaling_summary(time_series)
+    if pedaling is not None:
+        result["pedaling"] = pedaling
     return result
